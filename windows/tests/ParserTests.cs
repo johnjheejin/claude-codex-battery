@@ -64,15 +64,33 @@ public static class ParserTests
             "{\"five_hour\":{\"utilization\":10},\"limits\":[" +
             "{\"kind\":\"weekly_scoped\",\"percent\":91,\"resets_at\":\"2099-01-02T00:00:00Z\"," +
             "\"scope\":{\"model\":{\"display_name\":\"Fable\"}}}]}",
-            ConnectionState.Connected, "test"), "Claude parses a Fable scoped weekly limit");
-        AssertEqual(9, TrayApplicationContext.FableWk.PercentLeft, "Fable weekly remaining");
+            ConnectionState.Connected, "test"), "Claude parses a model-scoped weekly limit");
+        AssertEqual(9, TrayApplicationContext.ModelWk.PercentLeft, "Model cap weekly remaining");
+        AssertEqual("Fable Week", TrayApplicationContext.ModelWk.Name, "Model cap is named by the API");
+        AssertEqual("CF", TrayApplicationContext.ModelWk.WindowLabel, "Model cap label follows the model name");
+
+        // A new top model must not make the row disappear: the parser used to
+        // match the literal name "Fable" and dropped everything else.
+        ResetUsage();
+        AssertTrue(parser.ParseClaudeJson(
+            "{\"five_hour\":{\"utilization\":10},\"limits\":[" +
+            "{\"kind\":\"weekly_scoped\",\"percent\":50,\"resets_at\":\"2099-01-02T00:00:00Z\"," +
+            "\"scope\":{\"model\":{\"display_name\":\"Opus 5\"}}}]}",
+            ConnectionState.Connected, "test"), "Claude parses a renamed top model");
+        AssertEqual(50, TrayApplicationContext.ModelWk.PercentLeft, "Renamed model still reports remaining");
+        AssertEqual("Opus 5 Week", TrayApplicationContext.ModelWk.Name, "Renamed model relabels the row");
+        AssertEqual("CO", TrayApplicationContext.ModelWk.WindowLabel, "Renamed model relabels the capsule");
 
         ResetUsage();
         AssertTrue(parser.ParseClaudeJson(
             "{\"five_hour\":{\"utilization\":10},\"limits\":[" +
-            "{\"kind\":\"weekly_scoped\",\"percent\":50,\"scope\":{\"model\":{\"display_name\":\"Other\"}}}]}",
-            ConnectionState.Connected, "test"), "Claude ignores unrelated scoped model limits");
-        AssertEqual(-1, TrayApplicationContext.FableWk.PercentLeft, "Fable remains hidden when its limit is absent");
+            "{\"kind\":\"weekly\",\"percent\":50}]}",
+            ConnectionState.Connected, "test"), "Claude tolerates limits with no model scope");
+        AssertEqual(-1, TrayApplicationContext.ModelWk.PercentLeft, "Model row stays hidden without a scoped limit");
+
+        AssertEqual("CF", TrayApplicationContext.ModelCapLabel("Fable"), "Label derives from the first letter");
+        AssertEqual("CO", TrayApplicationContext.ModelCapLabel("Opus 4.8"), "Label ignores version digits");
+        AssertEqual("CM", TrayApplicationContext.ModelCapLabel(""), "Empty model name falls back");
 
         ResetUsage();
         AssertTrue(parser.ParseCodexLiveJson(
@@ -80,6 +98,58 @@ public static class ParserTests
             ConnectionState.Connected, "test"), "Codex tolerates unknown fields and numeric strings");
         AssertEqual(75, TrayApplicationContext.Codex5h.PercentLeft, "Codex numeric string percentage");
         AssertEqual("now", TrayApplicationContext.Codex5h.ResetTimeStr, "Expired reset is explicit");
+
+        // The API answers 200 with "five_hour": null while no 5h window is open. That is a
+        // valid answer (live -> nothing spent -> 100% left), and the unknown case is never
+        // filled in with a made-up number.
+        ResetUsage();
+        AssertTrue(parser.ParseClaudeJson(
+            "{\"five_hour\":null,\"seven_day\":{\"utilization\":40,\"resets_at\":\"2099-01-02T00:00:00Z\"}}",
+            ConnectionState.Connected, "test"), "Claude accepts a live five_hour null");
+        AssertEqual(100, TrayApplicationContext.Claude5h.PercentLeft, "Live five_hour null reads as full");
+        AssertEqual("no 5h window open", TrayApplicationContext.Claude5h.ResetTimeStr, "Live five_hour null says no window is open");
+        AssertTrue(TrayApplicationContext.Claude5h.State == ConnectionState.Connected, "Live five_hour null counts as connected");
+        AssertEqual(60, TrayApplicationContext.ClaudeWk.PercentLeft, "Weekly still parses next to five_hour null");
+
+        ResetUsage();
+        AssertTrue(parser.ParseClaudeJson(
+            "{\"five_hour\":null,\"seven_day\":{\"utilization\":40,\"resets_at\":\"2099-01-02T00:00:00Z\"}}",
+            ConnectionState.OfflineCached, "test"), "Claude accepts a cached five_hour null");
+        AssertEqual(-1, TrayApplicationContext.Claude5h.PercentLeft, "Cached five_hour null stays unknown, not full");
+        AssertEqual("unknown until the usage API answers", TrayApplicationContext.Claude5h.ResetTimeStr, "Cached five_hour null explains the unknown");
+        AssertTrue(TrayApplicationContext.Claude5h.State == ConnectionState.OfflineCached, "Cached five_hour null keeps the row visible");
+
+        ResetUsage();
+        AssertTrue(parser.ParseClaudeJson(
+            "{\"five_hour\":null}", ConnectionState.Connected, "test"), "Claude accepts five_hour null as the only field");
+        AssertFalse(parser.ParseClaudeJson("{\"seven_day\":null}", ConnectionState.Connected, "test"), "Claude rejects a body without the five_hour key and no data");
+
+        // A cached window whose reset has passed has refilled; a future reset keeps its number
+        ResetUsage();
+        AssertTrue(parser.ParseClaudeJson(
+            "{\"five_hour\":{\"utilization\":80,\"resets_at\":\"2000-01-01T00:00:00Z\"}," +
+            "\"seven_day\":{\"utilization\":40,\"resets_at\":\"2099-01-02T00:00:00Z\"}}",
+            ConnectionState.OfflineCached, "test"), "Claude parses a cached window past its reset");
+        AssertEqual(100, TrayApplicationContext.Claude5h.PercentLeft, "Expired cached 5h window reads as 0% used");
+        AssertEqual(60, TrayApplicationContext.ClaudeWk.PercentLeft, "Unexpired weekly window keeps its usage");
+
+        // Ask-at-most-every-5-minutes and the failure pause
+        DateTime t0 = new DateTime(2026, 11, 22, 12, 0, 0, DateTimeKind.Utc);
+        AssertTrue(TrayApplicationContext.IsUsageCacheFresh(t0.AddSeconds(-299), t0), "Cache 299s old is served as live");
+        AssertFalse(TrayApplicationContext.IsUsageCacheFresh(t0.AddSeconds(-300), t0), "Cache 300s old is asked again");
+        AssertFalse(TrayApplicationContext.IsUsageCacheFresh(t0.AddSeconds(60), t0), "Cache from the future is not trusted");
+        AssertEqual(300, TrayApplicationContext.NextUsagePauseSeconds(0), "First pause is 5 minutes");
+        AssertEqual(600, TrayApplicationContext.NextUsagePauseSeconds(300), "Pause doubles");
+        AssertEqual(1200, TrayApplicationContext.NextUsagePauseSeconds(600), "Pause doubles again");
+        AssertEqual(1800, TrayApplicationContext.NextUsagePauseSeconds(1200), "Pause caps at 30 minutes");
+        AssertEqual(1800, TrayApplicationContext.NextUsagePauseSeconds(1800), "Pause stays at the cap");
+        AssertEqual(300, TrayApplicationContext.UsagePauseSecondsFor(300, 120), "Smaller Retry-After keeps the pause");
+        AssertEqual(900, TrayApplicationContext.UsagePauseSecondsFor(300, 900), "Larger Retry-After wins");
+        AssertEqual(1800, TrayApplicationContext.UsagePauseSecondsFor(300, 99999), "Retry-After is capped at 30 minutes");
+        System.Collections.Generic.Dictionary<string, object> withNull = new System.Collections.Generic.Dictionary<string, object>();
+        withNull["five_hour"] = null;
+        AssertTrue(TrayApplicationContext.HasFiveHourKey(withNull), "A null five_hour value still counts as the key being present");
+        AssertFalse(TrayApplicationContext.HasFiveHourKey(new System.Collections.Generic.Dictionary<string, object>()), "No key is not an answer");
 
         AssertThrows(delegate
         {
@@ -126,17 +196,18 @@ public static class ParserTests
             "futureSetting=False"
         });
         AssertFalse(visibility.Get("claude5h"), "Visibility parses hidden Claude 5h");
-        AssertFalse(visibility.Get("fableWeek"), "Visibility parses hidden Fable Week");
+        AssertFalse(visibility.Get("fableWeek"), "Visibility parses hidden model week");
         AssertTrue(visibility.Get("codexWeek"), "Invalid visibility value preserves the default");
 
         visibility.Set("codex5h", false);
         MetricVisibilitySettings visibilityRoundTrip = MetricVisibilitySettings.Parse(visibility.ToLines());
         AssertFalse(visibilityRoundTrip.Get("claude5h"), "Visibility round trip preserves Claude 5h");
-        AssertFalse(visibilityRoundTrip.Get("fableWeek"), "Visibility round trip preserves Fable Week");
+        AssertFalse(visibilityRoundTrip.Get("fableWeek"), "Visibility round trip preserves model week");
         AssertFalse(visibilityRoundTrip.Get("codex5h"), "Visibility round trip preserves Codex 5h");
         AssertTrue(visibilityRoundTrip.Get("claudeWeek"), "Visibility round trip preserves shown rows");
 
         RunVisibleRowsTests();
+        RunRenamedModelVisibilityTest();
 
         if (failures == 0) Console.WriteLine("Parser, refresh gate, cache, settings, and dashboard tests passed.");
         return failures == 0 ? 0 : 1;
@@ -146,7 +217,7 @@ public static class ParserTests
     {
         TrayApplicationContext.Claude5h = new BatteryData { Name = "Claude 5h", WindowLabel = "C5" };
         TrayApplicationContext.ClaudeWk = new BatteryData { Name = "Claude Week", WindowLabel = "CW" };
-        TrayApplicationContext.FableWk = new BatteryData { Name = "Fable Week", WindowLabel = "FW" };
+        TrayApplicationContext.ModelWk = new BatteryData { Name = "Model Week", WindowLabel = "CM" };
         TrayApplicationContext.Codex5h = new BatteryData { Name = "Codex 5h", WindowLabel = "X5" };
         TrayApplicationContext.CodexWk = new BatteryData { Name = "Codex Week", WindowLabel = "XW" };
     }
@@ -179,7 +250,7 @@ public static class ParserTests
         {
             ConnectUsage(TrayApplicationContext.Claude5h, "Live Claude");
             ConnectUsage(TrayApplicationContext.ClaudeWk, "Live Claude");
-            ConnectUsage(TrayApplicationContext.FableWk, "Live Claude");
+            ConnectUsage(TrayApplicationContext.ModelWk, "Live Claude");
         }
         if (codexConnected)
         {
@@ -210,7 +281,7 @@ public static class ParserTests
         MethodInfo getState = typeof(Control).GetMethod("GetState", BindingFlags.NonPublic | BindingFlags.Instance);
         foreach (string panelName in new string[]
         {
-            "pnlClaude5h", "pnlClaudeWk", "pnlFableWk", "pnlCodex5h", "pnlCodexWk"
+            "pnlClaude5h", "pnlClaudeWk", "pnlModelWk", "pnlCodex5h", "pnlCodexWk"
         })
         {
             Panel panel = (Panel)GetFlyoutField(panelName).GetValue(form);
@@ -242,6 +313,36 @@ public static class ParserTests
         usage.PercentLeft = 75;
         usage.ResetTimeStr = "1h";
         usage.SourceInfo = source;
+    }
+
+    private static void RunRenamedModelVisibilityTest()
+    {
+        ResetUsage();
+        TrayApplicationContext.ModelWk.Name = "Opus 5 Week";
+        ConnectUsage(TrayApplicationContext.ModelWk, "Cached Claude model");
+        TrayApplicationContext.ModelWk.State = ConnectionState.OfflineCached;
+
+        using (FlyoutForm form = new FlyoutForm(new TrayApplicationContext(true)))
+        {
+            MetricVisibilitySettings visibility = Visibility(false, false, true, false, false);
+            GetFlyoutField("metricVisibility").SetValue(form, visibility);
+            form.UpdateUI();
+            Panel panel = (Panel)GetFlyoutField("pnlModelWk").GetValue(form);
+            AssertEqual("Opus 5 Week", ((Label)panel.Controls[0]).Text, "Model row keeps its API-derived name");
+            AssertEqual(1, CountVisibleRows(form), "Only the renamed model row is shown");
+
+            visibility.ModelWeek = false;
+            form.UpdateUI();
+            AssertEqual(0, CountVisibleRows(form), "Renamed model row can be hidden");
+            AssertEqual("⚡ Claude Limits", ((Label)GetFlyoutField("lblHeader").GetValue(form)).Text,
+                "Hidden model row still identifies its provider");
+            AssertEqual("● Status: Cached Claude model", ((Label)GetFlyoutField("lblStatus").GetValue(form)).Text,
+                "Hidden model row retains its cached source");
+
+            visibility.ModelWeek = true;
+            form.UpdateUI();
+            AssertEqual(1, CountVisibleRows(form), "Renamed model row can be shown again");
+        }
     }
 
     private static void AssertTrue(bool value, string name)

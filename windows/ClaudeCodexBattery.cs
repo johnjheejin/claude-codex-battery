@@ -52,7 +52,7 @@ namespace ClaudeCodexBattery
     {
         public bool Claude5h = true;
         public bool ClaudeWeek = true;
-        public bool FableWeek = true;
+        public bool ModelWeek = true; // persisted under the old "fableWeek" key so existing settings files keep working
         public bool Codex5h = true;
         public bool CodexWeek = true;
 
@@ -62,7 +62,7 @@ namespace ClaudeCodexBattery
             {
                 case "claude5h": return Claude5h;
                 case "claudeWeek": return ClaudeWeek;
-                case "fableWeek": return FableWeek;
+                case "fableWeek": return ModelWeek;
                 case "codex5h": return Codex5h;
                 case "codexWeek": return CodexWeek;
                 default: return true;
@@ -75,7 +75,7 @@ namespace ClaudeCodexBattery
             {
                 case "claude5h": Claude5h = value; break;
                 case "claudeWeek": ClaudeWeek = value; break;
-                case "fableWeek": FableWeek = value; break;
+                case "fableWeek": ModelWeek = value; break;
                 case "codex5h": Codex5h = value; break;
                 case "codexWeek": CodexWeek = value; break;
             }
@@ -103,7 +103,7 @@ namespace ClaudeCodexBattery
             {
                 "claude5h=" + Claude5h.ToString(),
                 "claudeWeek=" + ClaudeWeek.ToString(),
-                "fableWeek=" + FableWeek.ToString(),
+                "fableWeek=" + ModelWeek.ToString(),
                 "codex5h=" + Codex5h.ToString(),
                 "codexWeek=" + CodexWeek.ToString()
             };
@@ -175,7 +175,8 @@ namespace ClaudeCodexBattery
 
         public static BatteryData Claude5h = new BatteryData { Name = "Claude 5h", WindowLabel = "C5" };
         public static BatteryData ClaudeWk = new BatteryData { Name = "Claude Week", WindowLabel = "CW" };
-        public static BatteryData FableWk = new BatteryData { Name = "Fable Week", WindowLabel = "FW" };
+        // Named by the API on the first successful parse; this is only the placeholder.
+        public static BatteryData ModelWk = new BatteryData { Name = "Model Week", WindowLabel = "CM" };
         public static BatteryData Codex5h = new BatteryData { Name = "Codex 5h", WindowLabel = "X5" };
         public static BatteryData CodexWk = new BatteryData { Name = "Codex Week", WindowLabel = "XW" };
         public static MascotSkin CurrentSkin = MascotSkin.Slime;
@@ -263,7 +264,7 @@ namespace ClaudeCodexBattery
             ToolStripMenuItem visibleRowsSubMenu = new ToolStripMenuItem("Visible usage rows");
             visibleRowsSubMenu.DropDownItems.Add(CreateVisibilityMenuItem("Claude 5h", "claude5h"));
             visibleRowsSubMenu.DropDownItems.Add(CreateVisibilityMenuItem("Claude Week", "claudeWeek"));
-            visibleRowsSubMenu.DropDownItems.Add(CreateVisibilityMenuItem("Fable Week", "fableWeek"));
+            visibleRowsSubMenu.DropDownItems.Add(CreateVisibilityMenuItem(ModelWk.Name, "fableWeek"));
             visibleRowsSubMenu.DropDownItems.Add(CreateVisibilityMenuItem("Codex 5h", "codex5h"));
             visibleRowsSubMenu.DropDownItems.Add(CreateVisibilityMenuItem("Codex Week", "codexWeek"));
             visibleRowsSubMenu.DropDownOpening += new EventHandler((s, e) =>
@@ -274,6 +275,7 @@ namespace ClaudeCodexBattery
                     if (rowItem != null && rowItem.Tag is string)
                     {
                         rowItem.Checked = flyoutForm.IsMetricEnabled((string)rowItem.Tag);
+                        if ((string)rowItem.Tag == "fableWeek") rowItem.Text = ModelWk.Name;
                     }
                 }
             });
@@ -438,7 +440,10 @@ namespace ClaudeCodexBattery
             if (hasClaude)
             {
                 BatteryData claudeTip = Claude5h.PercentLeft >= 0 ? Claude5h : ClaudeWk;
-                tooltip.AppendLine(string.Format("Claude: {0}% left (resets {1})", claudeTip.PercentLeft, claudeTip.ResetTimeStr));
+                if (claudeTip.PercentLeft >= 0)
+                    tooltip.AppendLine(string.Format("Claude: {0}% left (resets {1})", claudeTip.PercentLeft, claudeTip.ResetTimeStr));
+                else
+                    tooltip.AppendLine("Claude: 5h unknown");
             }
             if (!hasCodex && !hasClaude)
             {
@@ -689,6 +694,56 @@ namespace ClaudeCodexBattery
 
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
 
+        // The usage endpoint rate-limits per account (Claude Code and statuslines poll it too).
+        // Ask at most once per 5 minutes, and after a failure stay quiet until the pause ends.
+        internal const int UsageMinIntervalSeconds = 300;
+        internal const int UsageMaxPauseSeconds = 1800;
+        internal const string NoWindowOpenText = "no 5h window open";
+        internal const string UnknownFiveHourText = "unknown until the usage API answers";
+        private static DateTime claudeRetryAfterUtc = DateTime.MinValue;
+        private static int claudePauseSeconds = 0;
+        // Why the last live attempt gave no fresh answer: "rateLimited" | "loginExpired" | "failed" | null
+        internal static string ClaudeIssue;
+
+        // A cached answer younger than the minimum interval is served as live instead of asking again
+        internal static bool IsUsageCacheFresh(DateTime writtenUtc, DateTime nowUtc)
+        {
+            double age = (nowUtc - writtenUtc).TotalSeconds;
+            return age >= 0 && age < UsageMinIntervalSeconds;
+        }
+
+        // Doubling pause after each failure: 5 -> 10 -> 20 -> 30 min
+        internal static int NextUsagePauseSeconds(int previousPause)
+        {
+            return Math.Min(UsageMaxPauseSeconds, Math.Max(300, previousPause * 2));
+        }
+
+        // How long to stay quiet: the pause, or Retry-After when that is larger (capped)
+        internal static int UsagePauseSecondsFor(int pause, int retryAfterSeconds)
+        {
+            return Math.Max(Math.Min(Math.Max(retryAfterSeconds, 0), UsageMaxPauseSeconds), pause);
+        }
+
+        // A response object that HAS the five_hour key is a valid answer even when its value is
+        // null (the API sends null while no 5h window is open). Only a missing key is a bad body.
+        internal static bool HasFiveHourKey(IDictionary<string, object> root)
+        {
+            return root != null && root.ContainsKey("five_hour");
+        }
+
+        private void NoteClaudeUsageFailure(int status, int retryAfterSeconds, DateTime nowUtc)
+        {
+            if (status == 401 || status == 403)
+            {
+                ClaudeIssue = "loginExpired";
+                claudeRetryAfterUtc = nowUtc.AddSeconds(100);
+                return;
+            }
+            ClaudeIssue = status == 429 ? "rateLimited" : "failed";
+            claudePauseSeconds = NextUsagePauseSeconds(claudePauseSeconds);
+            claudeRetryAfterUtc = nowUtc.AddSeconds(UsagePauseSecondsFor(claudePauseSeconds, retryAfterSeconds));
+        }
+
         private void FetchClaudeUsage()
         {
             string userDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -697,37 +752,99 @@ namespace ClaudeCodexBattery
             string cacheFile = Path.Combine(stateDir, ".claude-usage-windows.json");
             string noLiveFile = Path.Combine(stateDir, ".no-live");
             bool success = false;
+            DateTime nowUtc = DateTime.UtcNow;
 
             SetUnavailable(Claude5h, "Not connected");
             SetUnavailable(ClaudeWk, "Not connected");
-            SetUnavailable(FableWk, "Not connected");
+            SetUnavailable(ModelWk, "Not connected");
 
-            if (!File.Exists(noLiveFile) && File.Exists(credFile))
+            // 1. A recent answer (any value of five_hour, even null) counts as live - no new call
+            if (File.Exists(cacheFile))
             {
                 try
                 {
-                    IDictionary<string, object> credentials = ParseObject(File.ReadAllText(credFile));
-                    string token = GetString(GetValue(GetObject(credentials, "claudeAiOauth"), "accessToken"));
-                    if (!string.IsNullOrEmpty(token))
+                    if (IsUsageCacheFresh(File.GetLastWriteTimeUtc(cacheFile), nowUtc))
                     {
-                        HttpWebRequest req = CreateRequest("https://api.anthropic.com/api/oauth/usage", token);
-                        req.Headers.Add("anthropic-beta", "oauth-2025-04-20");
-                        using (WebResponse resp = req.GetResponse())
-                        using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
+                        string cached = File.ReadAllText(cacheFile);
+                        if (HasFiveHourKey(ParseObject(cached)))
                         {
-                            string json = sr.ReadToEnd();
-                            success = ParseClaudeJson(json, ConnectionState.Connected, "Live Anthropic OAuth API");
-                            if (success)
-                            {
-                                Directory.CreateDirectory(stateDir);
-                                WriteCacheAtomic(cacheFile, json);
-                            }
+                            success = ParseClaudeJson(cached, ConnectionState.Connected, "Live Anthropic OAuth API");
+                            if (success) ClaudeIssue = null;
                         }
                     }
                 }
                 catch { }
             }
 
+            // 2. Ask the API, unless disabled or paused after an earlier failure
+            if (!success && !File.Exists(noLiveFile) && File.Exists(credFile) && nowUtc >= claudeRetryAfterUtc)
+            {
+                try
+                {
+                    IDictionary<string, object> credentials = ParseObject(File.ReadAllText(credFile));
+                    IDictionary<string, object> oauth = GetObject(credentials, "claudeAiOauth");
+                    string token = GetString(GetValue(oauth, "accessToken"));
+                    double? expiresAt = GetNumber(GetValue(oauth, "expiresAt")); // epoch ms
+                    bool expired = expiresAt.HasValue &&
+                        (expiresAt.Value > 1e12 ? expiresAt.Value / 1000.0 : expiresAt.Value) <= (nowUtc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds + 60;
+                    if (!string.IsNullOrEmpty(token) && expired)
+                    {
+                        // An expired token is never sent - only Claude Code renews it
+                        ClaudeIssue = "loginExpired";
+                    }
+                    else if (!string.IsNullOrEmpty(token))
+                    {
+                        int status = -1;
+                        int retryAfter = 0;
+                        string json = null;
+                        try
+                        {
+                            HttpWebRequest req = CreateRequest("https://api.anthropic.com/api/oauth/usage", token);
+                            req.Headers.Add("anthropic-beta", "oauth-2025-04-20");
+                            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                            using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
+                            {
+                                status = (int)resp.StatusCode;
+                                json = sr.ReadToEnd();
+                            }
+                        }
+                        catch (WebException ex)
+                        {
+                            HttpWebResponse errResp = ex.Response as HttpWebResponse;
+                            if (errResp != null)
+                            {
+                                status = (int)errResp.StatusCode;
+                                int.TryParse(errResp.Headers["Retry-After"], out retryAfter);
+                                errResp.Close();
+                            }
+                        }
+
+                        if (json != null && status >= 200 && status < 300)
+                        {
+                            try
+                            {
+                                if (HasFiveHourKey(ParseObject(json)))
+                                {
+                                    success = ParseClaudeJson(json, ConnectionState.Connected, "Live Anthropic OAuth API");
+                                    if (success)
+                                    {
+                                        Directory.CreateDirectory(stateDir);
+                                        WriteCacheAtomic(cacheFile, json);
+                                        claudePauseSeconds = 0;
+                                        claudeRetryAfterUtc = DateTime.MinValue;
+                                        ClaudeIssue = null;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                        if (!success) NoteClaudeUsageFailure(status, retryAfter, nowUtc);
+                    }
+                }
+                catch { }
+            }
+
+            // 3. Last good answer from disk (a window past its reset reads as refilled)
             if (!success && File.Exists(cacheFile))
             {
                 try
@@ -741,13 +858,36 @@ namespace ClaudeCodexBattery
         internal bool ParseClaudeJson(string json, ConnectionState state, string source)
         {
             IDictionary<string, object> root = ParseObject(json);
-            bool fiveHour = ApplyUsageWindow(Claude5h, GetObject(root, "five_hour"), "utilization", "resets_at", state, source);
-            bool weekly = ApplyUsageWindow(ClaudeWk, GetObject(root, "seven_day"), "utilization", "resets_at", state, source);
-            bool fableWeekly = ParseClaudeScopedLimit(root, "Fable", FableWk, state, source);
-            return fiveHour || weekly || fableWeekly;
+            bool fiveHour;
+            if (GetObject(root, "five_hour") != null)
+            {
+                fiveHour = ApplyUsageWindow(Claude5h, GetObject(root, "five_hour"), "utilization", "resets_at", state, source, true);
+            }
+            else if (HasFiveHourKey(root))
+            {
+                // five_hour present but null. A live answer means no 5h window is open, so nothing
+                // is spent -> 100% left. A cached copy says nothing about now -> unknown ("?"),
+                // never a stand-in such as elapsed block time.
+                Claude5h.PercentLeft = state == ConnectionState.Connected ? 100 : -1;
+                Claude5h.ResetTimeStr = state == ConnectionState.Connected ? NoWindowOpenText : UnknownFiveHourText;
+                Claude5h.State = state;
+                Claude5h.SourceInfo = source;
+                Claude5h.LastUpdated = DateTime.Now;
+                fiveHour = true;
+            }
+            else
+            {
+                fiveHour = false;
+            }
+            bool weekly = ApplyUsageWindow(ClaudeWk, GetObject(root, "seven_day"), "utilization", "resets_at", state, source, true);
+            bool modelWeekly = ParseClaudeModelCap(root, ModelWk, state, source);
+            return fiveHour || weekly || modelWeekly;
         }
 
-        private bool ParseClaudeScopedLimit(IDictionary<string, object> root, string modelName,
+        // The weekly cap scoped to a model. The model is whatever the API says it
+        // is - matching a hard-coded name here made the row vanish the day the
+        // top model was renamed. Name and label follow the response.
+        private bool ParseClaudeModelCap(IDictionary<string, object> root,
             BatteryData target, ConnectionState state, string source)
         {
             object[] limits = GetValue(root, "limits") as object[];
@@ -761,11 +901,29 @@ namespace ClaudeCodexBattery
                 IDictionary<string, object> scope = GetObject(limit, "scope");
                 IDictionary<string, object> model = GetObject(scope, "model");
                 string displayName = GetString(GetValue(model, "display_name"));
-                if (!string.Equals(displayName, modelName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.IsNullOrEmpty(displayName)) continue;
 
-                return ApplyUsageWindow(target, limit, "percent", "resets_at", state, source);
+                target.Name = displayName + " Week";
+                target.WindowLabel = ModelCapLabel(displayName);
+                return ApplyUsageWindow(target, limit, "percent", "resets_at", state, source, true);
             }
             return false;
+        }
+
+        // "Fable" -> "CF", "Opus 4.8" -> "CO". C5 and CW belong to the other two
+        // Claude rows, so a name starting with those characters skips ahead.
+        public static string ModelCapLabel(string displayName)
+        {
+            if (string.IsNullOrEmpty(displayName)) return "CM";
+            string upper = displayName.ToUpperInvariant();
+            for (int i = 0; i < upper.Length; i++)
+            {
+                char c = upper[i];
+                if (!char.IsLetterOrDigit(c)) continue;
+                string cand = "C" + c;
+                if (cand != "C5" && cand != "CW") return cand;
+            }
+            return "CM";
         }
 
         private void FetchCodexUsage()
@@ -901,11 +1059,17 @@ namespace ClaudeCodexBattery
         }
 
         private bool ApplyUsageWindow(BatteryData target, IDictionary<string, object> window, string usedKey,
-            string resetKey, ConnectionState state, string source)
+            string resetKey, ConnectionState state, string source, bool refillExpired = false)
         {
             if (window == null) return false;
             double? used = GetNumber(GetValue(window, usedKey));
             if (!used.HasValue) return false;
+            // Claude: a window whose reset has passed (cached copy after a 429 or offline) has refilled
+            if (refillExpired)
+            {
+                DateTime? resetUtc = ParseResetUtc(GetValue(window, resetKey));
+                if (resetUtc.HasValue && resetUtc.Value <= DateTime.UtcNow) used = 0.0;
+            }
             target.PercentLeft = Math.Max(0, Math.Min(100, (int)Math.Round(100.0 - used.Value)));
             target.ResetTimeStr = FormatReset(GetValue(window, resetKey));
             target.State = state;
@@ -920,6 +1084,20 @@ namespace ClaudeCodexBattery
             data.ResetTimeStr = "Unavailable";
             data.State = ConnectionState.NotConnected;
             data.SourceInfo = source;
+        }
+
+        private static DateTime? ParseResetUtc(object value)
+        {
+            if (value == null) return null;
+            DateTimeOffset resetAt;
+            string text = value as string;
+            if (!string.IsNullOrEmpty(text) && DateTimeOffset.TryParse(text, out resetAt)) return resetAt.UtcDateTime;
+            try
+            {
+                double epoch = Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture);
+                return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(epoch);
+            }
+            catch { return null; }
         }
 
         private string FormatReset(object value)
@@ -1073,8 +1251,8 @@ namespace ClaudeCodexBattery
 
         private TrayApplicationContext appContext;
         private Label lblHeader;
-        private Panel pnlClaude5h, pnlClaudeWk, pnlFableWk, pnlCodex5h, pnlCodexWk;
-        private Label lblClaude5h, lblClaudeWk, lblFableWk, lblCodex5h, lblCodexWk;
+        private Panel pnlClaude5h, pnlClaudeWk, pnlModelWk, pnlCodex5h, pnlCodexWk;
+        private Label lblClaude5h, lblClaudeWk, lblModelWk, lblCodex5h, lblCodexWk;
         private Label lblStatus;
         private Button btnRefresh, btnSettings, btnClose;
         private ContextMenuStrip settingsMenu;
@@ -1135,7 +1313,7 @@ namespace ClaudeCodexBattery
 
             pnlClaude5h = CreateMetricRow(ref y, "Claude 5h", out lblClaude5h);
             pnlClaudeWk = CreateMetricRow(ref y, "Claude Week", out lblClaudeWk);
-            pnlFableWk = CreateMetricRow(ref y, "Fable Week", out lblFableWk);
+            pnlModelWk = CreateMetricRow(ref y, TrayApplicationContext.ModelWk.Name, out lblModelWk);
             pnlCodex5h = CreateMetricRow(ref y, "Codex 5h", out lblCodex5h);
             pnlCodexWk = CreateMetricRow(ref y, "Codex Week", out lblCodexWk);
 
@@ -1296,14 +1474,14 @@ namespace ClaudeCodexBattery
         {
             bool hasClaude5h = TrayApplicationContext.Claude5h.State != ConnectionState.NotConnected;
             bool hasClaudeWk = TrayApplicationContext.ClaudeWk.State != ConnectionState.NotConnected;
-            bool hasFableWk = TrayApplicationContext.FableWk.State != ConnectionState.NotConnected;
+            bool hasModelWk = TrayApplicationContext.ModelWk.State != ConnectionState.NotConnected;
             bool hasCodex5h = TrayApplicationContext.Codex5h.State != ConnectionState.NotConnected;
             bool hasCodexWk = TrayApplicationContext.CodexWk.State != ConnectionState.NotConnected;
-            bool hasClaude = hasClaude5h || hasClaudeWk || hasFableWk;
+            bool hasClaude = hasClaude5h || hasClaudeWk || hasModelWk;
             bool hasCodex = hasCodex5h || hasCodexWk;
             bool showClaude5h = hasClaude5h && metricVisibility.Claude5h;
             bool showClaudeWk = hasClaudeWk && metricVisibility.ClaudeWeek;
-            bool showFableWk = hasFableWk && metricVisibility.FableWeek;
+            bool showModelWk = hasModelWk && metricVisibility.ModelWeek;
             bool showCodex5h = hasCodex5h && metricVisibility.Codex5h;
             bool showCodexWk = hasCodexWk && metricVisibility.CodexWeek;
 
@@ -1313,7 +1491,7 @@ namespace ClaudeCodexBattery
             {
                 pnlClaude5h.Visible = showClaude5h;
                 pnlClaudeWk.Visible = showClaudeWk;
-                pnlFableWk.Visible = showFableWk;
+                pnlModelWk.Visible = showModelWk;
                 if (showClaude5h)
                 {
                     pnlClaude5h.Location = new Point(10, y); y += 39;
@@ -1324,17 +1502,17 @@ namespace ClaudeCodexBattery
                     pnlClaudeWk.Location = new Point(10, y); y += 39;
                     UpdateRow(pnlClaudeWk, lblClaudeWk, TrayApplicationContext.ClaudeWk);
                 }
-                if (showFableWk)
+                if (showModelWk)
                 {
-                    pnlFableWk.Location = new Point(10, y); y += 39;
-                    UpdateRow(pnlFableWk, lblFableWk, TrayApplicationContext.FableWk);
+                    pnlModelWk.Location = new Point(10, y); y += 39;
+                    UpdateRow(pnlModelWk, lblModelWk, TrayApplicationContext.ModelWk);
                 }
             }
             else
             {
                 pnlClaude5h.Visible = false;
                 pnlClaudeWk.Visible = false;
-                pnlFableWk.Visible = false;
+                pnlModelWk.Visible = false;
             }
 
             if (hasCodex)
@@ -1365,7 +1543,7 @@ namespace ClaudeCodexBattery
             lblStatus.Location = new Point(10, y);
 
             string cSrc = !hasClaude ? "Claude: Offline" : (hasClaude5h ? TrayApplicationContext.Claude5h.SourceInfo :
-                (hasClaudeWk ? TrayApplicationContext.ClaudeWk.SourceInfo : TrayApplicationContext.FableWk.SourceInfo));
+                (hasClaudeWk ? TrayApplicationContext.ClaudeWk.SourceInfo : TrayApplicationContext.ModelWk.SourceInfo));
             string xSrc = !hasCodex ? "Codex: Offline" : (hasCodex5h ? TrayApplicationContext.Codex5h.SourceInfo : TrayApplicationContext.CodexWk.SourceInfo);
 
             if (hasCodex && !hasClaude)
@@ -1392,7 +1570,15 @@ namespace ClaudeCodexBattery
 
         private void UpdateRow(Panel pnl, Label valLbl, BatteryData data)
         {
-            valLbl.Text = string.Format("{0}% · {1}", data.PercentLeft, data.ResetTimeStr);
+            // The caption tracks the data, so a model rename shows up on refresh.
+            foreach (Control child in pnl.Controls)
+            {
+                Label title = child as Label;
+                if (title != null && title != valLbl) { title.Text = data.Name; break; }
+            }
+            valLbl.Text = data.PercentLeft < 0
+                ? string.Format("? · {0}", data.ResetTimeStr)
+                : string.Format("{0}% · {1}", data.PercentLeft, data.ResetTimeStr);
             valLbl.ForeColor = Color.White;
 
             pnl.Paint -= Panel_Paint;
@@ -1458,7 +1644,7 @@ namespace ClaudeCodexBattery
                             TrayApplicationContext.CodexWk.PercentLeft >= 0 ? TrayApplicationContext.CodexWk.PercentLeft :
                             TrayApplicationContext.Claude5h.PercentLeft >= 0 ? TrayApplicationContext.Claude5h.PercentLeft :
                             TrayApplicationContext.ClaudeWk.PercentLeft >= 0 ? TrayApplicationContext.ClaudeWk.PercentLeft :
-                            TrayApplicationContext.FableWk.PercentLeft;
+                            TrayApplicationContext.ModelWk.PercentLeft;
 
             if (TrayApplicationContext.CurrentSkin == MascotSkin.Slime)
             {

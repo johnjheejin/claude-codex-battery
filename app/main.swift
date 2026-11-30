@@ -18,10 +18,10 @@ func swiftBarDuplicate() -> Bool {
 func collectSnapshot() -> Snapshot {
   let now = Int(Date().timeIntervalSince1970)
   return Snapshot(now: now,
-                  usage: getClaudeUsage(now: now),
+                  claudeAll: getClaudeUsages(now: now),
                   block: getClaudeBlock(now: now),
                   models: getClaudeModels(),
-                  codex: getCodex(now: now),
+                  codexAll: getCodexAll(now: now),
                   update: getUpdateInfo(now: now))
 }
 
@@ -29,11 +29,16 @@ func collectSnapshot() -> Snapshot {
 func battItems(_ snap: Snapshot) -> [BattItem] {
   var items: [BattItem] = []
   if let u = snap.usage {
-    items.append(BattItem(label: "C5", remain: u.fiveHour.map { max(0, 100 - $0.pct) }))
-    items.append(BattItem(label: "CW", remain: u.weekly.map { max(0, 100 - $0.pct) }))
-    if let f = u.fable { items.append(BattItem(label: "CF", remain: max(0, 100 - f.pct))) }
-  } else if let b = snap.block {
-    items.append(BattItem(label: "C5", remain: max(0, 100 - b.elapsedPct)))
+    // A live response with five_hour null means no 5h window is open → nothing spent → full.
+    // A cached copy without it says nothing about now → nil, drawn as "?" (the ccusage
+    // block's elapsed time used to stand in here, but time passed is not quota used).
+    let c5 = u.fiveHour.map { max(0, 100 - $0.pct) } ?? (u.live ? 100 : nil)
+    items.append(BattItem(label: "C5", remain: c5))
+    if let w = u.weekly { items.append(BattItem(label: "CW", remain: max(0, 100 - w.pct))) }
+    for cap in u.modelCaps { items.append(BattItem(label: cap.label, remain: max(0, 100 - cap.pct))) }
+  } else if snap.block != nil {
+    // Spending is visible locally but no usage reading exists yet → unknown, not block time
+    items.append(BattItem(label: "C5", remain: nil))
   }
   if let cx = snap.codex, cx.primary != nil || cx.secondary != nil {
     // Only draws whichever window is active at the time — a missing window is omitted rather than shown as an empty capsule
@@ -121,6 +126,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       self, selector: #selector(rerender),
       name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
     refresh()
+    // --check-updates: runs Settings → Check for updates right away (for verification/screenshots)
+#if !MAS_BUILD
+    if CommandLine.arguments.contains("--check-updates") { checkForUpdates() }
+#endif
     timer = Timer.scheduledTimer(withTimeInterval: REFRESH_SECONDS, repeats: true) { [weak self] _ in
       self?.refresh()
     }
@@ -143,6 +152,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     if let img = renderBatteryImage(dark: dark, items: items,
                                     cat: catState(snap), catFrameIndex: catIdx) {
       setButtonImage(img)
+    }
+  }
+
+  // Settings → Menu bar account: repr is "claude\t<Keychain service>" or "codex\t<CODEX_HOME>"
+  @objc func setBarAccount(_ sender: NSMenuItem) {
+    guard let v = sender.representedObject as? String else { return }
+    let parts = v.split(separator: "\t", maxSplits: 1).map(String.init)
+    guard parts.count == 2 else { return }
+    UserDefaults.standard.set(parts[1], forKey: parts[0] == "codex" ? CODEX_BAR_KEY : CLAUDE_BAR_KEY)
+    rerender() // the snapshot already holds every login; only the order changes
+  }
+
+  // Settings → Accounts → Add … account: Terminal runs the CLI's own login in a fresh folder.
+  // Discovery runs on every refresh, so a few quick refreshes pick the new login up sooner.
+  @objc func addAccount(_ sender: NSMenuItem) {
+    guard let raw = sender.representedObject as? String, let kind = AccountKind(rawValue: raw) else { return }
+    guard openAddAccountTerminal(kind) else { NSSound.beep(); return }
+    for delay in [45.0, 90.0, 180.0, 300.0] {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refresh() }
     }
   }
 
@@ -201,8 +229,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   func maybeOfferCodexConnection() {
     guard codexGrantedURL() == nil,
           !UserDefaults.standard.bool(forKey: "askedCodexAccess") else { return }
-    UserDefaults.standard.set(true, forKey: "askedCodexAccess")
     guard FileManager.default.fileExists(atPath: realHomeDir() + "/.codex") else { return }
+    UserDefaults.standard.set(true, forKey: "askedCodexAccess")
     let a = NSAlert()
     a.messageText = tr("Show Codex batteries too?")
     a.informativeText = tr("Grant one-time access to your ~/.codex folder so the app can read your Codex login. You can do this later from Settings.")
@@ -216,10 +244,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   }
 #endif
 
+  private var refreshStartedAt: Date?
+  // Serial: per-login caches and pauses are plain dictionaries, so two collections must
+  // never overlap, even when one outlasts the 90s guard (many logins, all timing out)
+  private let collectQueue = DispatchQueue(label: "ccb.collect", qos: .utility)
   @objc func refresh() {
-    DispatchQueue.global(qos: .utility).async { [weak self] in
+    if let t = refreshStartedAt, Date().timeIntervalSince(t) < 90 { return }
+    refreshStartedAt = Date()
+    collectQueue.async { [weak self] in
       let snap = collectSnapshot()
-      DispatchQueue.main.async { self?.render(snap) }
+      DispatchQueue.main.async { self?.refreshStartedAt = nil; self?.render(snap) }
     }
   }
 
@@ -357,6 +391,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     rerender() // only the checkmark needs updating — no need to re-collect
   }
 
+  // Settings → Check for updates: asks GitHub now and says what it found
+  @objc func checkForUpdates() {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let latest = checkUpdateNow(now: Int(Date().timeIntervalSince1970))
+      DispatchQueue.main.async {
+        guard let self = self else { return }
+        let a = NSAlert()
+        if let v = latest, cmpVer(v, APP_VERSION) > 0 {
+          a.messageText = trf("v%@ is available", v)
+          a.informativeText = trf("You have v%@. Installing takes a few seconds and relaunches the app.", APP_VERSION)
+          a.addButton(withTitle: tr("Install now"))
+          a.addButton(withTitle: tr("Later"))
+        } else if latest != nil {
+          a.messageText = trf("You're up to date (v%@)", APP_VERSION)
+        } else {
+          a.messageText = tr("Couldn't check for updates — check your network")
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let choice = a.runModal()
+        self.refresh() // the menu picks up the fresh check (update row on top)
+        if let v = latest, cmpVer(v, APP_VERSION) > 0, choice == .alertFirstButtonReturn {
+          let item = NSMenuItem()
+          item.representedObject = v
+          self.selfUpdate(item)
+        }
+      }
+    }
+  }
+
   // One-click auto-update — download → verify signature → replace self → relaunch. Falls back to the releases page on failure
   @objc func selfUpdate(_ sender: NSMenuItem) {
     guard let v = sender.representedObject as? String else { return }
@@ -385,6 +448,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f)
     NSWorkspace.shared.open(URL(fileURLWithPath: f))
   }
+}
+
+// ── --render-items <path> <C5=?,CW=97,...>: saves the icon for given values as PNG ("?" = unknown) ──
+if let idx = CommandLine.arguments.firstIndex(of: "--render-items"), CommandLine.arguments.count > idx + 2 {
+  let items = CommandLine.arguments[idx + 2].split(separator: ",").map { kv -> BattItem in
+    let p = kv.split(separator: "=")
+    return BattItem(label: String(p[0]), remain: p.count > 1 ? Double(p[1]) : nil)
+  }
+  let dark = ProcessInfo.processInfo.environment["CCB_RENDER_LIGHT"] == nil
+  if let img = renderBatteryImage(dark: dark, items: items),
+     let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+     let png = rep.representation(using: .png, properties: [:]) {
+    try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[idx + 1]))
+    print("saved")
+  }
+  exit(0)
 }
 
 // ── --render-glint <path>: saves an intermediate glint frame as PNG (for render verification) ──
@@ -421,6 +500,17 @@ if CommandLine.arguments.contains("--self-update") {
   exit(0)
 }
 
+// ── --print-add-account claude|codex: prints the Terminal script Add … account would run (no UI) ──
+if let i = CommandLine.arguments.firstIndex(of: "--print-add-account") {
+  let args = CommandLine.arguments
+  guard i + 1 < args.count, let kind = AccountKind(rawValue: args[i + 1]) else {
+    FileHandle.standardError.write("usage: --print-add-account claude|codex\n".data(using: .utf8)!)
+    exit(2)
+  }
+  print(addAccountScript(kind, dir: nextFreeLoginDir(kind)), terminator: "")
+  exit(0)
+}
+
 // ── --dump-menu: prints the dropdown menu structure as text without UI (for verification) ──
 if CommandLine.arguments.contains("--dump-menu") {
   let snap = collectSnapshot()
@@ -442,24 +532,31 @@ if CommandLine.arguments.contains("--dump-menu") {
 if CommandLine.arguments.contains("--dump") {
   let snap = collectSnapshot()
   print("now:", snap.now)
-  if let u = snap.usage {
-    print("claude.live:", u.live)
-    if let w = u.fiveHour { print("claude.5h: used \(w.pct)% resetsAt \(w.resetsAt ?? -1)") }
-    if let w = u.weekly { print("claude.weekly: used \(w.pct)% resetsAt \(w.resetsAt ?? -1)") }
-    if let f = u.fable { print("claude.fable(\(f.model)): used \(f.pct)%") }
-  } else { print("claude: nil") }
+  print("claude.accounts:", snap.claudeAll.count, "bar:", snap.usage?.account.service ?? "-")
+  for u in snap.claude {
+    let a = u.account
+    print("claude[\(a.service)] default:\(a.isDefault) label:\(a.label ?? "-") login:\(a.cred != nil)",
+          "live:\(u.live) measuredAt:\(u.measuredAt) issue:\(u.issue.map { "\($0)" } ?? "-")")
+    if let w = u.fiveHour { print("  5h: used \(w.pct)% resetsAt \(w.resetsAt ?? -1)") }
+    if let w = u.weekly { print("  weekly: used \(w.pct)% resetsAt \(w.resetsAt ?? -1)") }
+    for cap in u.modelCaps { print("  modelCap[\(cap.label)] \(cap.model): used \(cap.pct)%") }
+  }
+  if snap.claudeAll.isEmpty { print("claude: nil") }
   if let b = snap.block {
     print(String(format: "ccusage.block: cost $%.2f tokens %@ elapsed %.0f%%", b.cost, fmtTok(b.tokens), b.elapsedPct))
   } else { print("ccusage.block: nil") }
   if let m = snap.models {
     print("ccusage.models:", m.models.map { "\(shortModel($0.name)) $\(String(format: "%.1f", $0.cost))" }.joined(separator: ", "))
   }
-  if let cx = snap.codex {
-    print("codex.live:", cx.live, "plan:", cx.plan ?? "-")
-    if let p = windowState(cx.primary, now: snap.now) { print("codex.5h: used \(p.pct)% resetsIn \(p.resetsIn ?? -1)s") }
-    if let s = windowState(cx.secondary, now: snap.now) { print("codex.weekly: used \(s.pct)% resetsIn \(s.resetsIn ?? -1)s") }
-    if let cr = cx.credits { print("codex.credits: has \(cr.hasCredits) unlimited \(cr.unlimited) balance \(cr.balance ?? 0)") }
-  } else { print("codex: nil") }
+  print("codex.accounts:", snap.codexAll.count, "bar:", snap.codex?.account.home ?? "-")
+  for cx in snap.codexes {
+    print("codex[\(cx.account.home)] default:\(cx.account.isDefault) label:\(cx.account.label ?? "-")",
+          "live:\(cx.live) plan:\(cx.plan ?? "-")")
+    if let p = windowState(cx.primary, now: snap.now) { print("  5h: used \(p.pct)% resetsIn \(p.resetsIn ?? -1)s") }
+    if let s = windowState(cx.secondary, now: snap.now) { print("  weekly: used \(s.pct)% resetsIn \(s.resetsIn ?? -1)s") }
+    if let cr = cx.credits { print("  credits: has \(cr.hasCredits) unlimited \(cr.unlimited) balance \(cr.balance ?? 0)") }
+  }
+  if snap.codexAll.isEmpty { print("codex: nil") }
   print("battItems:", battItems(snap).map { "\($0.label)=\($0.remain.map { String(Int($0.rounded())) } ?? "nil")" }.joined(separator: " "))
   print("swiftBarDuplicate:", swiftBarDuplicate())
   exit(0)
